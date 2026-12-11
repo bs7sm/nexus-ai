@@ -137,9 +137,11 @@ internal class InferenceEngineImpl private constructor(
                 _state.value = InferenceEngine.State.Initialized
                 Log.i(TAG, "Native library loaded! System info: \n${systemInfo()}")
 
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to load native library", e)
+            } catch (e: CancellationException) {
                 throw e
+            } catch (e: Throwable) {
+                Log.e(TAG, "Failed to initialize native AI engine", e)
+                _state.value = InferenceEngine.State.Error(e)
             }
         }
     }
