@@ -1,13 +1,9 @@
 package ai.nexus.local
 
 import android.Manifest
-import android.content.Intent
 import android.content.Context
 import android.os.Bundle
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
-import android.speech.tts.TextToSpeech
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -33,9 +29,16 @@ import ai.nexus.local.data.NexusDatabase
 import ai.nexus.local.data.entity.ConversationEntity
 import ai.nexus.local.data.entity.MessageEntity
 import ai.nexus.local.model.LlamaCppModelProvider
+import ai.nexus.local.voice.ArabicVoiceEngine
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
@@ -53,102 +56,87 @@ class MainActivity : ComponentActivity() {
         Room.databaseBuilder(applicationContext, NexusDatabase::class.java, "nexus-ai.db").build()
     }
 
-    private var speechRecognizer: SpeechRecognizer? = null
-    private var textToSpeech: TextToSpeech? = null
-    @Volatile private var offlineArabicVoiceReady = false
+    private val voiceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    @Volatile private var voiceJob: Job? = null
+    @Volatile private var voiceEngine: ArabicVoiceEngine? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        textToSpeech = TextToSpeech(applicationContext) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                val arabicVoice = textToSpeech?.voices
-                    ?.filter { it.locale.language == "ar" && !it.isNetworkConnectionRequired }
-                    ?.sortedByDescending { it.locale.country.equals("SA", ignoreCase = true) }
-                    ?.firstOrNull()
-                if (arabicVoice != null) {
-                    textToSpeech?.voice = arabicVoice
-                    textToSpeech?.language = arabicVoice.locale
-                    offlineArabicVoiceReady = true
-                }
-            }
-        }
         setContent { NexusChatApp(database = database, host = this) }
     }
 
-    fun startOfflineArabicRecognition(onResult: (String) -> Unit, reportError: (String) -> Unit) {
-        if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
-            reportError("لا تتوفر خدمة تعرف صوت محلية على الجهاز. لن نستخدم التعرف السحابي.")
-            return
-        }
-        runCatching { speechRecognizer?.destroy() }
-        speechRecognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(this).apply {
-            setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {}
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {}
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-                override fun onPartialResults(partialResults: Bundle?) {}
-                override fun onResults(results: Bundle?) {
-                    val spoken = results
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull().orEmpty()
-                    if (spoken.isNotBlank()) onResult(spoken)
-                    else reportError("لم أتمكن من فهم الكلام، حاول مرة أخرى.")
-                }
-                override fun onError(error: Int) {
-                    val message = when (error) {
-                        SpeechRecognizer.ERROR_NO_MATCH -> "لم أفهم الكلام."
-                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "لم أسمع كلاماً."
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "لم يتم منح إذن الميكروفون."
-                        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
-                        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "حزمة التعرف العربية غير متاحة محلياً على الجهاز."
-                        else -> "تعذر التعرف على الصوت (رمز $error)."
+    fun startVoiceConversation(
+        onStatus: (String) -> Unit,
+        onAssistantSpeaking: (Boolean) -> Unit,
+        onTurn: suspend (String) -> String,
+        onError: (String) -> Unit
+    ) {
+        if (voiceJob?.isActive == true) return
+        voiceJob = voiceScope.launch {
+            val engine = ArabicVoiceEngine(applicationContext)
+            voiceEngine = engine
+            try {
+                onStatus("المكالمة جاهزة. أستمع إليك بالعربية...")
+                while (isActive) {
+                    onStatus("أستمع إليك الآن... تحدث بشكل طبيعي")
+                    val spoken = engine.captureAndTranscribe()
+                    if (spoken.isNullOrBlank()) continue
+                    onStatus("سمعتك: ${spoken.take(90)}")
+                    val reply = onTurn(spoken)
+                    if (reply.isNotBlank() && isActive) {
+                        onStatus("أجيبك بصوت عربي...")
+                        onAssistantSpeaking(true)
+                        try {
+                            engine.speakArabic(reply)
+                        } finally {
+                            onAssistantSpeaking(false)
+                        }
                     }
-                    reportError(message)
                 }
-            })
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-SA")
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ar-SA")
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                Log.e("NEXUS-VOICE", "Voice conversation failed", error)
+                onError("تعذرت المكالمة الصوتية المحلية: ${error.message ?: error.javaClass.simpleName}")
+            } finally {
+                engine.stop()
+                if (voiceEngine === engine) voiceEngine = null
+                if (voiceJob?.isActive == false) onAssistantSpeaking(false)
             }
-            startListening(intent)
         }
     }
 
-    fun speakOfflineArabic(
+    fun speakArabic(
         text: String,
+        onStart: () -> Unit = {},
         onDone: () -> Unit = {},
-        onError: () -> Unit = {}
-    ): Boolean {
-        val tts = textToSpeech
-        if (!offlineArabicVoiceReady || tts == null) return false
-        val utteranceId = "nexus-${System.currentTimeMillis()}"
-        tts.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) {}
-            override fun onDone(utteranceId: String?) { runOnUiThread { onDone() } }
-            @Deprecated("Deprecated in Java")
-            override fun onError(utteranceId: String?) { runOnUiThread { onError() } }
-            override fun onError(utteranceId: String?, errorCode: Int) { runOnUiThread { onError() } }
-        })
-        return tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId) == TextToSpeech.SUCCESS
+        onError: (String) -> Unit = {}
+    ) {
+        voiceScope.launch {
+            val engine = voiceEngine ?: ArabicVoiceEngine(applicationContext).also { voiceEngine = it }
+            try {
+                onStart()
+                engine.speakArabic(text)
+                onDone()
+            } catch (error: Throwable) {
+                onError(error.message ?: "فشل توليد الصوت العربي")
+            }
+        }
+    }
+
+    fun interruptVoicePlayback() {
+        voiceEngine?.interruptPlayback()
     }
 
     fun stopVoice() {
-        runCatching { speechRecognizer?.cancel() }
-        runCatching { textToSpeech?.stop() }
+        voiceEngine?.stop()
+        voiceJob?.cancel()
+        voiceJob = null
     }
 
     override fun onDestroy() {
-        speechRecognizer?.destroy()
-        speechRecognizer = null
-        textToSpeech?.stop()
-        textToSpeech?.shutdown()
-        textToSpeech = null
+        stopVoice()
+        voiceScope.cancel()
         super.onDestroy()
     }
 }
@@ -171,7 +159,7 @@ private fun NexusChatApp(database: NexusDatabase, host: MainActivity) {
     var isRestoringContext by remember { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
-    var voiceStatus by remember { mutableStateOf("المكالمة الصوتية المحلية تتطلب توفر التعرف والنطق العربيين دون اتصال") }
+    var voiceStatus by remember { mutableStateOf("المكالمة الصوتية العربية المحلية جاهزة بعد تثبيت النماذج المدمجة") }
     var voiceConversationActive by remember { mutableStateOf(false) }
     var isAssistantSpeaking by remember { mutableStateOf(false) }
 
@@ -225,63 +213,48 @@ private fun NexusChatApp(database: NexusDatabase, host: MainActivity) {
         }
     }
 
-    fun beginVoiceTurn() {
-        if (!voiceConversationActive || isBusy || isRestoringContext || !isModelReady) return
-        voiceStatus = "أستمع إليك الآن... تحدث بالعربية"
-        host.startOfflineArabicRecognition(
-            onResult = { spoken ->
-                if (voiceConversationActive) {
-                    scope.launch {
-                        val conversationId = selectedConversationId
-                        if (conversationId == null) {
-                            voiceConversationActive = false
-                            voiceStatus = "أنشئ محادثة أولاً."
-                            return@launch
-                        }
-                        isBusy = true
-                        try {
-                            val now = System.currentTimeMillis()
-                            database.messageDao().insert(
-                                MessageEntity(UUID.randomUUID().toString(), conversationId, "user", spoken, now)
-                            )
-                            database.conversationDao().updateActivity(conversationId, spoken.take(32), now)
-                            voiceStatus = "أفكر في الرد..."
-                            val response = withContext(Dispatchers.Default) { provider.generate(spoken) }
-                            database.messageDao().insert(
-                                MessageEntity(UUID.randomUUID().toString(), conversationId, "assistant", response.text, System.currentTimeMillis())
-                            )
-                            if (voiceConversationActive) {
-                                voiceStatus = "أجيبك صوتياً..."
-                                val started = host.speakOfflineArabic(
-                                    text = response.text,
-                                    onDone = {
-                                        isAssistantSpeaking = false
-                                        if (voiceConversationActive) beginVoiceTurn()
-                                    },
-                                    onError = {
-                                        isAssistantSpeaking = false
-                                        voiceConversationActive = false
-                                        voiceStatus = "تعذر تشغيل الصوت العربي المحلي."
-                                    }
-                                )
-                                isAssistantSpeaking = started
-                                if (!started) {
-                                    voiceConversationActive = false
-                                    voiceStatus = "لا يوجد صوت عربي مثبت يعمل دون اتصال. أوقفت المكالمة الصوتية."
-                                }
-                            }
-                        } catch (e: Exception) {
-                            voiceConversationActive = false
-                            voiceStatus = "توقفت المكالمة بسبب خطأ: ${e.message ?: e.javaClass.simpleName}"
-                        } finally {
-                            isBusy = false
-                        }
+    fun beginVoiceConversation() {
+        if (voiceConversationActive || !isModelReady || isRestoringContext) return
+        val initialConversationId = selectedConversationId
+        if (initialConversationId == null) {
+            voiceStatus = "أنشئ محادثة أولاً."
+            return
+        }
+        voiceConversationActive = true
+        voiceStatus = "أجهز محركي الصوتي العربي المحلي..."
+        host.startVoiceConversation(
+            onStatus = { status -> voiceStatus = status },
+            onAssistantSpeaking = { speaking -> isAssistantSpeaking = speaking },
+            onTurn = { spoken ->
+                val conversationId = selectedConversationId ?: initialConversationId
+                isBusy = true
+                try {
+                    val now = System.currentTimeMillis()
+                    withContext(Dispatchers.IO) {
+                        database.messageDao().insert(
+                            MessageEntity(UUID.randomUUID().toString(), conversationId, "user", spoken, now)
+                        )
+                        database.conversationDao().updateActivity(conversationId, spoken.take(32), now)
                     }
+                    voiceStatus = "أفكر في إجابتك محلياً..."
+                    val response = withContext(Dispatchers.Default) { provider.generate(spoken) }
+                    withContext(Dispatchers.IO) {
+                        database.messageDao().insert(
+                            MessageEntity(
+                                UUID.randomUUID().toString(), conversationId, "assistant",
+                                response.text, System.currentTimeMillis()
+                            )
+                        )
+                    }
+                    response.text
+                } finally {
+                    isBusy = false
                 }
             },
-            reportError = { error ->
-                voiceStatus = error
+            onError = { error ->
                 voiceConversationActive = false
+                isAssistantSpeaking = false
+                voiceStatus = error
             }
         )
     }
@@ -290,12 +263,8 @@ private fun NexusChatApp(database: NexusDatabase, host: MainActivity) {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            if (isModelReady) {
-                voiceConversationActive = true
-                beginVoiceTurn()
-            } else {
-                voiceStatus = "حمّل نموذج الذكاء الاصطناعي أولاً لبدء المكالمة."
-            }
+            if (isModelReady) beginVoiceConversation()
+            else voiceStatus = "حمّل نموذج الذكاء الاصطناعي أولاً لبدء المكالمة."
         } else {
             voiceConversationActive = false
             voiceStatus = "يلزم السماح باستخدام الميكروفون للمكالمة الصوتية."
@@ -461,10 +430,9 @@ private fun NexusChatApp(database: NexusDatabase, host: MainActivity) {
                             OutlinedButton(
                                 onClick = {
                                     if (voiceConversationActive && isAssistantSpeaking) {
-                                        host.stopVoice()
+                                        host.interruptVoicePlayback()
                                         isAssistantSpeaking = false
-                                        voiceStatus = "تمت مقاطعة الرد. أستمع إليك..."
-                                        beginVoiceTurn()
+                                        voiceStatus = "تمت مقاطعة الرد. أعود للاستماع إليك..."
                                     } else if (voiceConversationActive) {
                                         voiceConversationActive = false
                                         host.stopVoice()
@@ -473,7 +441,7 @@ private fun NexusChatApp(database: NexusDatabase, host: MainActivity) {
                                         audioPermission.launch(Manifest.permission.RECORD_AUDIO)
                                     }
                                 },
-                                enabled = !isBusy && !isRestoringContext && isModelReady,
+                                enabled = !isRestoringContext && isModelReady,
                                 modifier = Modifier.height(54.dp)
                             ) { Text(if (isAssistantSpeaking) "مقاطعة" else if (voiceConversationActive) "إنهاء" else "مكالمة 🎙") }
                             Button(
@@ -554,9 +522,12 @@ private fun NexusChatApp(database: NexusDatabase, host: MainActivity) {
                                     text = message.content,
                                     isUser = message.role == "user",
                                     onSpeak = {
-                                        val ok = host.speakOfflineArabic(message.content)
-                                        voiceStatus = if (ok) "يجري نطق الرد بصوت عربي محلي"
-                                            else "لا يوجد صوت عربي مثبت يعمل دون اتصال على الجهاز."
+                                        host.speakArabic(
+                                            message.content,
+                                            onStart = { voiceStatus = "يجري توليد الصوت العربي محلياً" },
+                                            onDone = { voiceStatus = "اكتمل تشغيل الرد الصوتي" },
+                                            onError = { voiceStatus = "تعذر تشغيل الصوت: $it" }
+                                        )
                                     }
                                 )
                             }
@@ -586,7 +557,7 @@ private fun NexusChatApp(database: NexusDatabase, host: MainActivity) {
                                     }
                                 )
                             }
-                            Text("وضع المكالمة يستمع ثم يجيب صوتياً ويعود للاستماع تلقائياً. يعتمد حالياً على حزم Android العربية غير المتصلة المثبتة على الجهاز.",
+                            Text("الصوت محلي بالكامل: Moonshine v2 للتعرف على العربية وSupertonic 3 للنطق العربي. بعد تثبيت هذه النسخة لا يحتاج الصوت إلى حزم Android أو اتصال بالإنترنت.",
                                 style = MaterialTheme.typography.bodySmall)
                             OutlinedButton(
                                 onClick = { modelPicker.launch(arrayOf("application/octet-stream", "application/x-gguf", "*/*")) },

@@ -13,12 +13,20 @@ android {
         applicationId = "ai.nexus.local"
         minSdk = 33
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.5.0"
+        versionCode = 6
+        versionName = "0.6.0"
+        ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildFeatures { compose = true }
+
+    // Keep large ONNX weights uncompressed so native inference can access them efficiently.
+    androidResources { noCompress += listOf("onnx", "ort", "bin") }
+
+    packaging {
+        jniLibs { pickFirsts += "**/libc++_shared.so" }
+    }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -30,6 +38,7 @@ android {
 
 dependencies {
     implementation(project(":llama-android"))
+    implementation("com.github.k2-fsa:sherpa-onnx:v2.0.4")
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)

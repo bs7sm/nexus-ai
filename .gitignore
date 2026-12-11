@@ -8,3 +8,6 @@ local.properties
 *.jks
 *.keystore
 .env
+
+# Downloaded during CI and bundled into the APK
+app/src/main/assets/audio_models/

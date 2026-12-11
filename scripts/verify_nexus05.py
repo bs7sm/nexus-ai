@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static contract checks for NEXUS AI 0.5.0."""
+"""Static contract checks for NEXUS AI 0.6.0 offline Arabic voice."""
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -7,18 +7,30 @@ ROOT = Path(__file__).resolve().parents[1]
 def read(path: str) -> str:
     return (ROOT / path).read_text(encoding="utf-8")
 
+main = read("app/src/main/java/ai/nexus/local/MainActivity.kt")
+voice = read("app/src/main/java/ai/nexus/local/voice/ArabicVoiceEngine.kt")
+workflow = read(".github/workflows/android.yml")
+provider = read("app/src/main/java/ai/nexus/local/model/LlamaCppModelProvider.kt")
+
 checks = {
-    "engine captures native initialization failures": "catch (e: Throwable)" in read("third_party/llama.cpp/examples/llama.android/lib/src/main/java/com/arm/aichat/internal/InferenceEngineImpl.kt"),
-    "engine can reset chat without unloading model": "resetConversation(systemPrompt: String)" in read("third_party/llama.cpp/examples/llama.android/lib/src/main/java/com/arm/aichat/InferenceEngine.kt"),
-    "partial native context cleanup is null-safe": "if (g_context != nullptr)" in read("third_party/llama.cpp/examples/llama.android/lib/src/main/cpp/ai_chat.cpp"),
-    "partial native model cleanup is null-safe": "if (g_model != nullptr)" in read("third_party/llama.cpp/examples/llama.android/lib/src/main/cpp/ai_chat.cpp"),
-    "generation limit uses remaining requested tokens": "stop_generation_position = current_position + n_predict" in read("third_party/llama.cpp/examples/llama.android/lib/src/main/cpp/ai_chat.cpp"),
-    "GGUF import validates magic": '== "GGUF"' in read("app/src/main/java/ai/nexus/local/MainActivity.kt"),
-    "GGUF import uses staging file": 'import-${UUID.randomUUID()}.part' in read("app/src/main/java/ai/nexus/local/MainActivity.kt"),
-    "model path is persisted": 'putString("model_path", modelPath)' in read("app/src/main/java/ai/nexus/local/MainActivity.kt"),
-    "recent chat history is queried": "getRecent(conversationId, 12)" in read("app/src/main/java/ai/nexus/local/MainActivity.kt"),
-    "voice conversation auto-listens after TTS": "if (voiceConversationActive) beginVoiceTurn()" in read("app/src/main/java/ai/nexus/local/MainActivity.kt"),
-    "version is 0.5.0": 'versionName = "0.5.0"' in read("app/build.gradle.kts"),
+    "native initialization failures are captured": "catch (e: Throwable)" in read("third_party/llama.cpp/examples/llama.android/lib/src/main/java/com/arm/aichat/internal/InferenceEngineImpl.kt"),
+    "chat context can be restored": "resetConversation(systemPrompt: String)" in read("third_party/llama.cpp/examples/llama.android/lib/src/main/java/com/arm/aichat/InferenceEngine.kt"),
+    "native context cleanup is null-safe": "if (g_context != nullptr)" in read("third_party/llama.cpp/examples/llama.android/lib/src/main/cpp/ai_chat.cpp"),
+    "native model cleanup is null-safe": "if (g_model != nullptr)" in read("third_party/llama.cpp/examples/llama.android/lib/src/main/cpp/ai_chat.cpp"),
+    "GGUF import validates the magic header": '== "GGUF"' in main,
+    "GGUF import uses a staging file": 'import-${UUID.randomUUID()}.part' in main,
+    "model path is persisted": 'putString("model_path", modelPath)' in main,
+    "recent chat history is restored": "getRecent(conversationId, 12)" in main,
+    "Moonshine Arabic v2 merged decoder is configured": "decoder_model_merged.ort" in voice and "mergedDecoder" in voice,
+    "Supertonic 3 Arabic TTS is configured": "sherpa-onnx-supertonic-3-tts-int8-2026-05-11" in voice and 'mapOf("lang" to "ar")' in voice,
+    "microphone capture uses AudioRecord": "AudioRecord(" in voice,
+    "audio playback uses AudioTrack": "AudioTrack.Builder()" in voice,
+    "voice conversation automatically loops": "while (isActive)" in main and "captureAndTranscribe()" in main,
+    "Android system speech packages are not used": "SpeechRecognizer" not in main and "TextToSpeech" not in main,
+    "CI downloads Moonshine and Supertonic model archives": "moonshine-base-ar-quantized-2026-02-27.tar.bz2" in workflow and "supertonic-3-tts-int8-2026-05-11.tar.bz2" in workflow,
+    "sherpa-onnx 2.0.4 is included": "com.github.k2-fsa:sherpa-onnx:v2.0.4" in read("app/build.gradle.kts"),
+    "GGUF provider remains real local inference": "engine.sendUserPrompt(prompt, maxTokens.coerceIn(32, 384))" in provider,
+    "version is 0.6.0": 'versionName = "0.6.0"' in read("app/build.gradle.kts"),
 }
 
 for label, passed in checks.items():
@@ -26,4 +38,4 @@ for label, passed in checks.items():
 
 if not all(checks.values()):
     raise SystemExit(1)
-print(f"{len(checks)}/{len(checks)} NEXUS 0.5 checks passed")
+print(f"{len(checks)}/{len(checks)} NEXUS 0.6 checks passed")

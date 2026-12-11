@@ -20,3 +20,14 @@ Run repository checks:
 ```bash
 python3 scripts/verify_sprint1.py
 ```
+
+
+## Arabic offline voice (0.6.0)
+
+NEXUS AI now bundles an offline Arabic speech path in the APK build:
+
+- Moonshine v2 Arabic base for speech recognition.
+- Supertonic 3 int8 for Arabic speech synthesis.
+- Hands-free listen → transcribe → local GGUF response → speak → listen loop.
+
+GitHub Actions downloads the model archives and packages their weights into the APK. No Android Arabic speech pack or runtime network connection is required for the voice feature after installation. The GGUF chat model is still imported separately. See `docs/ARABIC_VOICE_0.6.md` for model details and limitations.

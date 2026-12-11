@@ -1,4 +1,4 @@
-name: Build NEXUS AI Android
+name: Build NEXUS AI Android with offline Arabic voice
 
 on:
   workflow_dispatch:
@@ -37,7 +37,37 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Verify NEXUS 0.5 contracts
+      - name: Download bundled offline Arabic speech models
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/assets/audio_models
+          ASR_ARCHIVE="$RUNNER_TEMP/moonshine-ar.tar.bz2"
+          TTS_ARCHIVE="$RUNNER_TEMP/supertonic3.tar.bz2"
+          curl --fail --location --retry 5 --retry-all-errors \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-base-ar-quantized-2026-02-27.tar.bz2" \
+            --output "$ASR_ARCHIVE"
+          curl --fail --location --retry 5 --retry-all-errors \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2" \
+            --output "$TTS_ARCHIVE"
+          tar -xjf "$ASR_ARCHIVE" -C app/src/main/assets/audio_models
+          tar -xjf "$TTS_ARCHIVE" -C app/src/main/assets/audio_models
+          ASR_DIR="app/src/main/assets/audio_models/sherpa-onnx-moonshine-base-ar-quantized-2026-02-27"
+          TTS_DIR="app/src/main/assets/audio_models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11"
+          test -s "$ASR_DIR/encoder_model.ort"
+          test -s "$ASR_DIR/decoder_model_merged.ort"
+          test -s "$ASR_DIR/tokens.txt"
+          rm -rf "$ASR_DIR/test_wavs"
+          test -s "$TTS_DIR/duration_predictor.int8.onnx"
+          test -s "$TTS_DIR/text_encoder.int8.onnx"
+          test -s "$TTS_DIR/vector_estimator.int8.onnx"
+          test -s "$TTS_DIR/vocoder.int8.onnx"
+          test -s "$TTS_DIR/tts.json"
+          test -s "$TTS_DIR/unicode_indexer.bin"
+          test -s "$TTS_DIR/voice.bin"
+          du -sh app/src/main/assets/audio_models
+
+      - name: Verify NEXUS 0.6 contracts
         run: python3 scripts/verify_nexus05.py
 
       - name: Run unit tests and build Debug APK
@@ -46,5 +76,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: nexus-ai-debug
+          name: nexus-ai-0.6-arabic-voice-debug
           path: app/build/outputs/apk/debug/*.apk
