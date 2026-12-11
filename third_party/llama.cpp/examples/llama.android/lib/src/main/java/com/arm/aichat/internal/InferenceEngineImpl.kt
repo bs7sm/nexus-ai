@@ -141,7 +141,9 @@ internal class InferenceEngineImpl private constructor(
                 throw e
             } catch (e: Throwable) {
                 Log.e(TAG, "Failed to initialize native AI engine", e)
-                _state.value = InferenceEngine.State.Error(e)
+                val error = if (e is Exception) e
+                    else RuntimeException("Native AI engine initialization failed", e)
+                _state.value = InferenceEngine.State.Error(error)
             }
         }
     }
