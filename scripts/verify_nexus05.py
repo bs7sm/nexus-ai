@@ -21,7 +21,7 @@ checks = {
     "GGUF import uses a staging file": 'import-${UUID.randomUUID()}.part' in main,
     "model path is persisted": 'putString("model_path", modelPath)' in main,
     "recent chat history is restored": "getRecent(conversationId, 12)" in main,
-    "Moonshine Arabic v2 merged decoder is configured": "decoder_model_merged.ort" in voice and "mergedDecoder" in voice,
+    "Moonshine Arabic v2 merged decoder is configured": "decoder_model_merged.ort" in voice and "OfflineMoonshineModelConfig.builder()" in voice and ".setMergedDecoder(" in voice,
     "Supertonic 3 Arabic TTS is configured": "sherpa-onnx-supertonic-3-tts-int8-2026-05-11" in voice and 'mapOf("lang" to "ar")' in voice,
     "microphone capture uses AudioRecord": "AudioRecord(" in voice,
     "audio playback uses AudioTrack": "AudioTrack.Builder()" in voice,
