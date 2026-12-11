@@ -25,6 +25,9 @@ interface InferenceEngine {
      */
     suspend fun setSystemPrompt(systemPrompt: String)
 
+    /** Reset the current chat context without unloading model weights. */
+    suspend fun resetConversation(systemPrompt: String)
+
     /**
      * Sends a user prompt to the loaded model and returns a Flow of generated tokens.
      */

@@ -37,8 +37,11 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build Debug APK
-        run: gradle --no-daemon assembleDebug
+      - name: Verify NEXUS 0.5 contracts
+        run: python3 scripts/verify_nexus05.py
+
+      - name: Run unit tests and build Debug APK
+        run: gradle --no-daemon testDebugUnitTest assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

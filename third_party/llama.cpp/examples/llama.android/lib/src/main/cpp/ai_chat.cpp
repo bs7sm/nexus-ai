@@ -113,12 +113,29 @@ static common_sampler *new_sampler(float temp) {
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_arm_aichat_internal_InferenceEngineImpl_prepare(JNIEnv * /*env*/, jobject /*unused*/) {
+    if (g_model == nullptr) {
+        LOGe("prepare(): model is null");
+        return 1;
+    }
     auto *context = init_context(g_model);
-    if (!context) { return 1; }
+    if (!context) { return 2; }
     g_context = context;
     g_batch = common_batch(context);
     g_chat_templates = common_chat_templates_init(g_model, "");
+    if (!g_chat_templates) {
+        LOGe("prepare(): failed to initialize chat templates");
+        llama_free(g_context);
+        g_context = nullptr;
+        return 3;
+    }
     g_sampler = new_sampler(DEFAULT_SAMPLER_TEMP);
+    if (!g_sampler) {
+        LOGe("prepare(): failed to initialize sampler");
+        g_chat_templates.reset();
+        llama_free(g_context);
+        g_context = nullptr;
+        return 4;
+    }
     return 0;
 }
 
@@ -265,7 +282,7 @@ static void reset_long_term_states(const bool clear_kv_cache = true) {
     system_prompt_position = 0;
     current_position = 0;
 
-    if (clear_kv_cache)
+    if (clear_kv_cache && g_context != nullptr)
         llama_memory_clear(llama_get_memory(g_context), false);
 }
 
@@ -429,10 +446,10 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_processUserPrompt(
     }
 
     // Ensure user prompt doesn't exceed the context size by truncating if necessary.
-    const int user_prompt_size = (int) user_tokens.size();
+    const int original_prompt_size = (int) user_tokens.size();
     const int max_batch_size = DEFAULT_CONTEXT_SIZE - OVERFLOW_HEADROOM;
-    if (user_prompt_size > max_batch_size) {
-        const int skipped_tokens = user_prompt_size - max_batch_size;
+    if (original_prompt_size > max_batch_size) {
+        const int skipped_tokens = original_prompt_size - max_batch_size;
         user_tokens.resize(max_batch_size);
         LOGw("%s: User prompt too long! Skipped %d tokens!", __func__, skipped_tokens);
     }
@@ -443,9 +460,9 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_processUserPrompt(
         return 2;
     }
 
-    // Update position
-    current_position += user_prompt_size;
-    stop_generation_position = current_position + user_prompt_size + n_predict;
+    // Track only tokens that were actually decoded after truncation.
+    current_position += (llama_pos) user_tokens.size();
+    stop_generation_position = current_position + n_predict;
     return 0;
 }
 
@@ -550,12 +567,21 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_unload(JNIEnv * /*unused*/, job
     reset_long_term_states();
     reset_short_term_states();
 
-    // Free up resources
-    common_sampler_free(g_sampler);
+    // Free partially initialized or fully initialized resources safely.
+    if (g_sampler != nullptr) {
+        common_sampler_free(g_sampler);
+        g_sampler = nullptr;
+    }
     g_chat_templates.reset();
     g_batch = common_batch();
-    llama_free(g_context);
-    llama_model_free(g_model);
+    if (g_context != nullptr) {
+        llama_free(g_context);
+        g_context = nullptr;
+    }
+    if (g_model != nullptr) {
+        llama_model_free(g_model);
+        g_model = nullptr;
+    }
 }
 
 extern "C"

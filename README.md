@@ -1,18 +1,22 @@
-# NEXUS AI 0.1 — Android Foundation
+# NEXUS AI 0.5.0 — Local Android Assistant
 
-Local-first, open-source Android assistant foundation.
+Android-first, local-first assistant built with Kotlin, Jetpack Compose, Room, and llama.cpp.
 
-## Stack
-- Kotlin 2.0.21, Android Gradle Plugin 8.7.3, JDK 17
-- Jetpack Compose, Room 2.6.1 / SQLite
-- ModelProvider abstraction; deterministic mock in Sprint 1
-- No INTERNET permission, telemetry, analytics, or cloud API
+## Runtime
+- GGUF model files are imported into the app's private storage; model weights are not bundled in this source archive.
+- Model imports are staged, checked for the GGUF file signature, and only promoted after a complete copy.
+- The last successfully loaded model path is restored on app launch.
+- Native model-load failures release partially allocated llama.cpp resources so another import can be attempted.
+- Recent messages from the selected Room conversation are restored into the model's system context.
+- The chat context is reset when switching conversations, without unloading model weights.
+
+## Voice status
+The current source still uses Android's on-device SpeechRecognizer and TextToSpeech interfaces. Arabic offline recognition and Arabic offline synthesis depend on compatible voice packages installed on the device; this release does not bundle dedicated Arabic ASR/TTS model weights and does not claim a fully self-contained Arabic voice-call experience.
 
 ## Build
-Open this folder in Android Studio, install Android SDK Platform 35, and sync Gradle.
-Run repository checks: `python3 scripts/verify_sprint1.py`
-Run Android unit tests from Android Studio or `gradle :app:testDebugUnitTest`.
+Use the included GitHub Actions workflow or Android Studio with JDK 17, Android SDK 35, NDK 29.0.13113456, and CMake 3.31.6.
 
-## Sprint 1 limitations
-No real inference engine or model weights yet. The mock provider is explicitly marked as mock.
-No agents, code execution, browser automation, or sandbox yet. Android APK compilation requires Android Studio/SDK.
+Run repository checks:
+```bash
+python3 scripts/verify_sprint1.py
+```
