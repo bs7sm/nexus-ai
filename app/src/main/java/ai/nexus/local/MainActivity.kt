@@ -1,6 +1,9 @@
 package ai.nexus.local
 
 import android.os.Bundle
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -15,6 +18,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -22,10 +26,13 @@ import androidx.room.Room
 import ai.nexus.local.data.NexusDatabase
 import ai.nexus.local.data.entity.ConversationEntity
 import ai.nexus.local.data.entity.MessageEntity
-import ai.nexus.local.model.MockModelProvider
+import ai.nexus.local.model.LlamaCppModelProvider
+import java.io.File
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 private val NexusBackground = Color(0xFF0D1117)
@@ -54,15 +61,46 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun NexusChatApp(database: NexusDatabase) {
     val scope = rememberCoroutineScope()
-    val provider = remember { MockModelProvider() }
-    val conversations by database.conversationDao()
-        .observeAll()
-        .collectAsState(initial = emptyList())
-
+    val context = LocalContext.current
+    val provider = remember(context) { LlamaCppModelProvider(context) }
+    var isModelReady by remember { mutableStateOf(false) }
+    var modelStatus by remember { mutableStateOf("لم يتم تحميل نموذج بعد") }
     var selectedConversationId by remember { mutableStateOf<String?>(null) }
     var draft by remember { mutableStateOf("") }
     var isSending by remember { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
+
+    val modelPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                isSending = true
+                modelStatus = "جارٍ استيراد النموذج وتهيئته..."
+                try {
+                    val modelPath = withContext(Dispatchers.IO) {
+                        val modelDir = File(context.filesDir, "models").apply { mkdirs() }
+                        val modelFile = File(modelDir, "nexus-model.gguf")
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            modelFile.outputStream().use { output -> input.copyTo(output) }
+                        } ?: error("تعذر قراءة ملف النموذج")
+                        modelFile.absolutePath
+                    }
+                    provider.loadModel(modelPath)
+                    isModelReady = true
+                    modelStatus = "النموذج المحلي جاهز"
+                } catch (e: Exception) {
+                    isModelReady = false
+                    modelStatus = "فشل تحميل النموذج: ${e.message ?: "خطأ غير معروف"}"
+                } finally {
+                    isSending = false
+                }
+            }
+        }
+    }
+    val conversations by database.conversationDao()
+        .observeAll()
+        .collectAsState(initial = emptyList())
 
     LaunchedEffect(Unit) {
         val existing = database.conversationDao().observeAll().first()
@@ -124,12 +162,16 @@ private fun NexusChatApp(database: NexusDatabase) {
                                 color = NexusText
                             )
                             Text(
-                                "مساعد محلي — وضع تجريبي",
+                                modelStatus,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = NexusMuted
                             )
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = { modelPicker.launch(arrayOf("*/*")) },
+                                enabled = !isSending
+                            ) { Text("تحميل نموذج") }
                             Box {
                                 TextButton(onClick = { showHistory = true }) {
                                     Text("المحادثات")
@@ -235,7 +277,7 @@ private fun NexusChatApp(database: NexusDatabase) {
                                     }
                                 }
                             },
-                            enabled = draft.isNotBlank() && !isSending && selectedConversationId != null,
+                            enabled = draft.isNotBlank() && !isSending && selectedConversationId != null && isModelReady,
                             modifier = Modifier.height(56.dp),
                             shape = RoundedCornerShape(18.dp)
                         ) {
@@ -262,13 +304,13 @@ private fun NexusChatApp(database: NexusDatabase) {
                                 fontWeight = FontWeight.Bold)
                             Spacer(Modifier.height(12.dp))
                             Text(
-                                "ابدأ محادثتك بكتابة رسالة في الأسفل.",
+                                "اختر «تحميل نموذج» لاستيراد ملف GGUF وتشغيل الذكاء الاصطناعي على هاتفك دون اتصال.",
                                 color = NexusMuted
                             )
-                            Spacer(Modifier.height(18.dp))
+                            Spacer(Modifier.height(12.dp))
                             Text(
-                                "تنبيه: الردود الحالية تجريبية محلية وليست صادرة عن نموذج ذكاء اصطناعي حقيقي.",
-                                color = NexusMuted,
+                                modelStatus,
+                                color = if (isModelReady) Color(0xFF69D18B) else NexusMuted,
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
@@ -290,7 +332,7 @@ private fun NexusChatApp(database: NexusDatabase) {
                             if (isSending) {
                                 item {
                                     Text(
-                                        "NEXUS يجهّز رداً تجريبياً...",
+                                        "NEXUS يفكر محلياً...",
                                         color = NexusMuted,
                                         modifier = Modifier.padding(8.dp)
                                     )
