@@ -1,10 +1,16 @@
 package ai.nexus.local
 
+import android.Manifest
+import android.content.Intent
+import android.content.Context
 import android.os.Bundle
-import android.net.Uri
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -17,10 +23,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.room.Room
 import ai.nexus.local.data.NexusDatabase
@@ -28,55 +34,133 @@ import ai.nexus.local.data.entity.ConversationEntity
 import ai.nexus.local.data.entity.MessageEntity
 import ai.nexus.local.model.LlamaCppModelProvider
 import java.io.File
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.util.UUID
 
-private val NexusBackground = Color(0xFF0D1117)
-private val NexusSurface = Color(0xFF161B22)
-private val NexusAccent = Color(0xFF8B7CF6)
-private val NexusText = Color(0xFFE6EDF3)
-private val NexusMuted = Color(0xFF9AA7B4)
+private val DarkBackground = Color(0xFF0D1117)
+private val DarkSurface = Color(0xFF161B22)
+private val DarkAccent = Color(0xFF8B7CF6)
+private val LightBackground = Color(0xFFF4F6FA)
+private val LightSurface = Color(0xFFFFFFFF)
+private val LightAccent = Color(0xFF6254C7)
 
 class MainActivity : ComponentActivity() {
     private val database by lazy {
-        Room.databaseBuilder(
-            applicationContext,
-            NexusDatabase::class.java,
-            "nexus-ai.db"
-        ).build()
+        Room.databaseBuilder(applicationContext, NexusDatabase::class.java, "nexus-ai.db").build()
     }
+
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var textToSpeech: TextToSpeech? = null
+    @Volatile private var offlineArabicVoiceReady = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent {
-            NexusChatApp(database = database)
+        textToSpeech = TextToSpeech(applicationContext) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                val arabicVoice = textToSpeech?.voices
+                    ?.filter { it.locale.language == "ar" && !it.isNetworkConnectionRequired }
+                    ?.sortedByDescending { it.locale.country.equals("SA", ignoreCase = true) }
+                    ?.firstOrNull()
+                if (arabicVoice != null) {
+                    textToSpeech?.voice = arabicVoice
+                    textToSpeech?.language = arabicVoice.locale
+                    offlineArabicVoiceReady = true
+                }
+            }
         }
+        setContent { NexusChatApp(database = database, host = this) }
+    }
+
+    fun startOfflineArabicRecognition(onResult: (String) -> Unit, reportError: (String) -> Unit) {
+        if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
+            reportError("لا تتوفر خدمة تعرف صوت محلية على الجهاز. لن نستخدم التعرف السحابي.")
+            return
+        }
+        runCatching { speechRecognizer?.destroy() }
+        speechRecognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(this).apply {
+            setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onResults(results: Bundle?) {
+                    val spoken = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull().orEmpty()
+                    if (spoken.isNotBlank()) onResult(spoken)
+                    else reportError("لم أتمكن من فهم الكلام، حاول مرة أخرى.")
+                }
+                override fun onError(error: Int) {
+                    val message = when (error) {
+                        SpeechRecognizer.ERROR_NO_MATCH -> "لم أفهم الكلام."
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "لم أسمع كلاماً."
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "لم يتم منح إذن الميكروفون."
+                        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+                        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "حزمة التعرف العربية غير متاحة محلياً على الجهاز."
+                        else -> "تعذر التعرف على الصوت (رمز $error)."
+                    }
+                    reportError(message)
+                }
+            })
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-SA")
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ar-SA")
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            }
+            startListening(intent)
+        }
+    }
+
+    fun speakOfflineArabic(text: String): Boolean {
+        if (!offlineArabicVoiceReady || textToSpeech == null) return false
+        textToSpeech?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "nexus-${System.currentTimeMillis()}")
+        return true
+    }
+
+    override fun onDestroy() {
+        speechRecognizer?.destroy()
+        speechRecognizer = null
+        textToSpeech?.stop()
+        textToSpeech?.shutdown()
+        textToSpeech = null
+        super.onDestroy()
     }
 }
 
 @Composable
-private fun NexusChatApp(database: NexusDatabase) {
-    val scope = rememberCoroutineScope()
+private fun NexusChatApp(database: NexusDatabase, host: MainActivity) {
     val context = LocalContext.current
-    val provider = remember(context) { LlamaCppModelProvider(context) }
+    val scope = rememberCoroutineScope()
+    val preferences = remember {
+        context.getSharedPreferences("nexus_preferences", Context.MODE_PRIVATE)
+    }
+    var isDarkTheme by remember { mutableStateOf(preferences.getBoolean("dark_theme", true)) }
+    val provider = remember(context) { LlamaCppModelProvider(context.applicationContext) }
     var isModelReady by remember { mutableStateOf(false) }
     var modelStatus by remember { mutableStateOf("لم يتم تحميل نموذج بعد") }
     var selectedConversationId by remember { mutableStateOf<String?>(null) }
     var draft by remember { mutableStateOf("") }
-    var isSending by remember { mutableStateOf(false) }
+    var isBusy by remember { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
+    var voiceStatus by remember { mutableStateOf("الإملاء والنطق المحليان يعتمدان على توفر حزم عربية دون اتصال") }
 
     val modelPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
+    ) { uri ->
         if (uri != null) {
             scope.launch {
-                isSending = true
-                modelStatus = "جارٍ استيراد النموذج وتهيئته..."
+                isBusy = true
+                modelStatus = "جارٍ استيراد النموذج..."
                 try {
                     val modelPath = withContext(Dispatchers.IO) {
                         val modelDir = File(context.filesDir, "models").apply { mkdirs() }
@@ -93,14 +177,30 @@ private fun NexusChatApp(database: NexusDatabase) {
                     isModelReady = false
                     modelStatus = "فشل تحميل النموذج: ${e.message ?: "خطأ غير معروف"}"
                 } finally {
-                    isSending = false
+                    isBusy = false
                 }
             }
         }
     }
-    val conversations by database.conversationDao()
-        .observeAll()
-        .collectAsState(initial = emptyList())
+
+    val audioPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            voiceStatus = "استمع الآن..."
+            host.startOfflineArabicRecognition(
+                onResult = { result ->
+                    draft = listOf(draft.trim(), result).filter { it.isNotBlank() }.joinToString(" ")
+                    voiceStatus = "تم تحويل الكلام إلى نص محلياً"
+                },
+                reportError = { voiceStatus = it }
+            )
+        } else {
+            voiceStatus = "يلزم السماح باستخدام الميكروفون للإملاء الصوتي."
+        }
+    }
+
+    val conversations by database.conversationDao().observeAll().collectAsState(initial = emptyList())
 
     LaunchedEffect(Unit) {
         val existing = database.conversationDao().observeAll().first()
@@ -108,23 +208,33 @@ private fun NexusChatApp(database: NexusDatabase) {
             val now = System.currentTimeMillis()
             val id = UUID.randomUUID().toString()
             database.conversationDao().insert(
-                ConversationEntity(
-                    id = id,
-                    title = "محادثة جديدة",
-                    createdAt = now,
-                    updatedAt = now
-                )
+                ConversationEntity(id = id, title = "محادثة جديدة", createdAt = now, updatedAt = now)
             )
             selectedConversationId = id
         } else {
             selectedConversationId = existing.first().id
         }
+
+        // Restore the previously imported GGUF model after app restart.
+        val savedModel = File(context.filesDir, "models/nexus-model.gguf")
+        if (savedModel.exists() && savedModel.length() > 0L) {
+            isBusy = true
+            modelStatus = "جارٍ استعادة النموذج المحفوظ..."
+            try {
+                provider.loadModel(savedModel.absolutePath)
+                isModelReady = true
+                modelStatus = "النموذج المحلي جاهز"
+            } catch (e: Exception) {
+                modelStatus = "تعذرت استعادة النموذج: ${e.message ?: "خطأ غير معروف"}"
+            } finally {
+                isBusy = false
+            }
+        }
     }
 
     val messagesFlow = remember(selectedConversationId) {
-        selectedConversationId?.let {
-            database.messageDao().observeForConversation(it)
-        } ?: flowOf(emptyList())
+        selectedConversationId?.let { database.messageDao().observeForConversation(it) }
+            ?: flowOf(emptyList())
     }
     val messages by messagesFlow.collectAsState(initial = emptyList())
     val listState = rememberLazyListState()
@@ -133,240 +243,245 @@ private fun NexusChatApp(database: NexusDatabase) {
         if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
     }
 
-    MaterialTheme(
-        colorScheme = darkColorScheme(
-            primary = NexusAccent,
+    val colors = if (isDarkTheme) {
+        darkColorScheme(
+            primary = DarkAccent,
             onPrimary = Color.White,
-            background = NexusBackground,
-            surface = NexusSurface,
-            onSurface = NexusText
+            background = DarkBackground,
+            surface = DarkSurface,
+            onSurface = Color(0xFFE6EDF3),
+            onBackground = Color(0xFFE6EDF3)
         )
-    ) {
+    } else {
+        lightColorScheme(
+            primary = LightAccent,
+            onPrimary = Color.White,
+            background = LightBackground,
+            surface = LightSurface,
+            onSurface = Color(0xFF1D2433),
+            onBackground = Color(0xFF1D2433)
+        )
+    }
+
+    MaterialTheme(colorScheme = colors) {
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Scaffold(
-                containerColor = NexusBackground,
+                containerColor = MaterialTheme.colorScheme.background,
                 topBar = {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(NexusSurface)
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surface)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column {
-                            Text(
-                                "NEXUS AI",
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = NexusText
-                            )
-                            Text(
-                                modelStatus,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = NexusMuted
-                            )
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(
-                                onClick = { modelPicker.launch(arrayOf("*/*")) },
-                                enabled = !isSending
-                            ) { Text("تحميل نموذج") }
-                            Box {
-                                TextButton(onClick = { showHistory = true }) {
-                                    Text("المحادثات")
-                                }
-                                DropdownMenu(
-                                    expanded = showHistory,
-                                    onDismissRequest = { showHistory = false }
-                                ) {
-                                    conversations.forEach { conversation ->
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(conversation.title, maxLines = 1)
-                                            },
-                                            onClick = {
-                                                selectedConversationId = conversation.id
-                                                showHistory = false
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                            TextButton(
-                                onClick = {
-                                    scope.launch {
-                                        val now = System.currentTimeMillis()
-                                        val id = UUID.randomUUID().toString()
-                                        database.conversationDao().insert(
-                                            ConversationEntity(
-                                                id = id,
-                                                title = "محادثة جديدة",
-                                                createdAt = now,
-                                                updatedAt = now
-                                            )
-                                        )
-                                        selectedConversationId = id
-                                        draft = ""
-                                    }
-                                }
-                            ) {
-                                Text("+ جديد")
-                            }
-                        }
-                    }
-                },
-                bottomBar = {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(NexusSurface)
-                            .imePadding()
-                            .navigationBarsPadding()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.Bottom
-                    ) {
-                        OutlinedTextField(
-                            value = draft,
-                            onValueChange = { draft = it },
-                            modifier = Modifier.weight(1f),
-                            placeholder = { Text("اكتب رسالتك هنا...") },
-                            enabled = !isSending,
-                            maxLines = 4,
-                            shape = RoundedCornerShape(22.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Button(
-                            onClick = {
-                                val text = draft.trim()
-                                val conversationId = selectedConversationId
-                                if (text.isNotEmpty() && conversationId != null && !isSending) {
-                                    draft = ""
-                                    isSending = true
-                                    scope.launch {
-                                        try {
-                                            val now = System.currentTimeMillis()
-                                            database.messageDao().insert(
-                                                MessageEntity(
-                                                    id = UUID.randomUUID().toString(),
-                                                    conversationId = conversationId,
-                                                    role = "user",
-                                                    content = text,
-                                                    createdAt = now
-                                                )
-                                            )
-                                            val title = text.take(32).ifBlank { "محادثة جديدة" }
-                                            database.conversationDao().updateActivity(
-                                                id = conversationId,
-                                                title = title,
-                                                updatedAt = System.currentTimeMillis()
-                                            )
-                                            val response = provider.generate(text)
-                                            database.messageDao().insert(
-                                                MessageEntity(
-                                                    id = UUID.randomUUID().toString(),
-                                                    conversationId = conversationId,
-                                                    role = "assistant",
-                                                    content = response.text,
-                                                    createdAt = System.currentTimeMillis()
-                                                )
-                                            )
-                                        } finally {
-                                            isSending = false
-                                        }
-                                    }
-                                }
-                            },
-                            enabled = draft.isNotBlank() && !isSending && selectedConversationId != null && isModelReady,
-                            modifier = Modifier.height(56.dp),
-                            shape = RoundedCornerShape(18.dp)
-                        ) {
-                            Text(if (isSending) "..." else "إرسال")
-                        }
-                    }
-                }
-            ) { padding ->
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(padding)
-                ) {
-                    if (messages.isEmpty()) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(28.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Text("مرحباً بك في NEXUS AI", color = NexusText,
-                                style = MaterialTheme.typography.headlineSmall,
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("NEXUS AI", style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.Bold)
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                "اختر «تحميل نموذج» لاستيراد ملف GGUF وتشغيل الذكاء الاصطناعي على هاتفك دون اتصال.",
-                                color = NexusMuted
-                            )
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                modelStatus,
-                                color = if (isModelReady) Color(0xFF69D18B) else NexusMuted,
-                                style = MaterialTheme.typography.bodySmall
-                            )
+                            Text(modelStatus, style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary, maxLines = 1)
                         }
-                    } else {
-                        LazyColumn(
-                            state = listState,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 12.dp),
-                            contentPadding = PaddingValues(vertical = 16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            items(messages, key = { it.id }) { message ->
-                                MessageBubble(
-                                    text = message.content,
-                                    isUser = message.role == "user"
-                                )
-                            }
-                            if (isSending) {
-                                item {
-                                    Text(
-                                        "NEXUS يفكر محلياً...",
-                                        color = NexusMuted,
-                                        modifier = Modifier.padding(8.dp)
+                        Box {
+                            TextButton(onClick = { showHistory = true }) { Text("السجل") }
+                            DropdownMenu(expanded = showHistory, onDismissRequest = { showHistory = false }) {
+                                conversations.forEach { conversation ->
+                                    DropdownMenuItem(
+                                        text = { Text(conversation.title, maxLines = 1) },
+                                        onClick = {
+                                            selectedConversationId = conversation.id
+                                            showHistory = false
+                                        }
                                     )
                                 }
                             }
                         }
+                        TextButton(onClick = { showSettings = true }) { Text("الإعدادات") }
+                        TextButton(
+                            onClick = {
+                                scope.launch {
+                                    val now = System.currentTimeMillis()
+                                    val id = UUID.randomUUID().toString()
+                                    database.conversationDao().insert(
+                                        ConversationEntity(id, "محادثة جديدة", createdAt = now, updatedAt = now)
+                                    )
+                                    selectedConversationId = id
+                                    draft = ""
+                                }
+                            }
+                        ) { Text("+") }
+                    }
+                },
+                bottomBar = {
+                    Column(
+                        modifier = Modifier.fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surface)
+                            .imePadding().navigationBarsPadding()
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.Bottom) {
+                            OutlinedTextField(
+                                value = draft,
+                                onValueChange = { draft = it },
+                                modifier = Modifier.weight(1f),
+                                placeholder = { Text("اكتب رسالتك أو استخدم الميكروفون...") },
+                                enabled = !isBusy,
+                                maxLines = 4,
+                                shape = RoundedCornerShape(20.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            IconButton(
+                                onClick = { audioPermission.launch(Manifest.permission.RECORD_AUDIO) },
+                                enabled = !isBusy
+                            ) { Text("🎙") }
+                            Button(
+                                onClick = {
+                                    val text = draft.trim()
+                                    val conversationId = selectedConversationId
+                                    if (text.isNotEmpty() && conversationId != null && !isBusy && isModelReady) {
+                                        draft = ""
+                                        isBusy = true
+                                        scope.launch {
+                                            try {
+                                                val now = System.currentTimeMillis()
+                                                database.messageDao().insert(
+                                                    MessageEntity(UUID.randomUUID().toString(), conversationId,
+                                                        "user", text, now)
+                                                )
+                                                val title = text.take(32).ifBlank { "محادثة جديدة" }
+                                                database.conversationDao().updateActivity(
+                                                    conversationId, title, System.currentTimeMillis()
+                                                )
+                                                val response = withContext(Dispatchers.Default) {
+                                                    provider.generate(text)
+                                                }
+                                                database.messageDao().insert(
+                                                    MessageEntity(UUID.randomUUID().toString(), conversationId,
+                                                        "assistant", response.text, System.currentTimeMillis())
+                                                )
+                                            } catch (e: Exception) {
+                                                database.messageDao().insert(
+                                                    MessageEntity(UUID.randomUUID().toString(), conversationId,
+                                                        "assistant", "حدث خطأ أثناء التوليد: ${e.message ?: "خطأ غير معروف"}",
+                                                        System.currentTimeMillis())
+                                                )
+                                            } finally {
+                                                isBusy = false
+                                            }
+                                        }
+                                    }
+                                },
+                                enabled = draft.isNotBlank() && !isBusy && selectedConversationId != null && isModelReady,
+                                modifier = Modifier.height(54.dp),
+                                shape = RoundedCornerShape(18.dp)
+                            ) { Text(if (isBusy) "..." else "إرسال") }
+                        }
+                        Text(voiceStatus, style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f),
+                            modifier = Modifier.padding(top = 3.dp, start = 6.dp))
                     }
                 }
+            ) { padding ->
+                Column(Modifier.fillMaxSize().padding(padding)) {
+                    if (messages.isEmpty()) {
+                        Column(
+                            modifier = Modifier.fillMaxSize().padding(28.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text("مرحباً بك في NEXUS AI",
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.height(10.dp))
+                            Text("مساعد ذكاء اصطناعي محلي. استورد ملف GGUF لتبدأ المحادثة.",
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
+                            Spacer(Modifier.height(16.dp))
+                            Button(onClick = { modelPicker.launch(arrayOf("*/*")) }, enabled = !isBusy) {
+                                Text("اختيار ملف النموذج")
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                            contentPadding = PaddingValues(vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            items(messages, key = { it.id }) { message ->
+                                MessageBubble(
+                                    text = message.content,
+                                    isUser = message.role == "user",
+                                    onSpeak = {
+                                        val ok = host.speakOfflineArabic(message.content)
+                                        voiceStatus = if (ok) "يجري نطق الرد بصوت عربي محلي"
+                                            else "لا يوجد صوت عربي مثبت يعمل دون اتصال على الجهاز."
+                                    }
+                                )
+                            }
+                            if (isBusy) {
+                                item { Text("NEXUS يعالج طلبك محلياً...", color = MaterialTheme.colorScheme.primary) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (showSettings) {
+                AlertDialog(
+                    onDismissRequest = { showSettings = false },
+                    title = { Text("إعدادات NEXUS AI") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()) {
+                                Text(if (isDarkTheme) "الوضع الداكن" else "الوضع الفاتح")
+                                Switch(
+                                    checked = isDarkTheme,
+                                    onCheckedChange = {
+                                        isDarkTheme = it
+                                        preferences.edit().putBoolean("dark_theme", it).apply()
+                                    }
+                                )
+                            }
+                            Text("الصوت يعمل محلياً فقط عند توفر حزمة تعرف عربية وصوت عربي غير متصل مثبتين على الجهاز.",
+                                style = MaterialTheme.typography.bodySmall)
+                            OutlinedButton(
+                                onClick = { modelPicker.launch(arrayOf("*/*")) },
+                                enabled = !isBusy,
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("تغيير نموذج GGUF") }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showSettings = false }) { Text("إغلاق") }
+                    }
+                )
             }
         }
     }
 }
 
 @Composable
-private fun MessageBubble(text: String, isUser: Boolean) {
+private fun MessageBubble(text: String, isUser: Boolean, onSpeak: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (isUser) Arrangement.Start else Arrangement.End
+        horizontalArrangement = if (isUser) Arrangement.Start else Arrangement.End,
+        verticalAlignment = Alignment.CenterVertically
     ) {
         Surface(
-            color = if (isUser) Color(0xFF263449) else NexusSurface,
-            shape = RoundedCornerShape(
-                topStart = 18.dp,
-                topEnd = 18.dp,
-                bottomStart = if (isUser) 18.dp else 4.dp,
-                bottomEnd = if (isUser) 4.dp else 18.dp
-            ),
-            modifier = Modifier.widthIn(max = 320.dp)
+            color = if (isUser) Color(0xFF344B69) else MaterialTheme.colorScheme.surface,
+            contentColor = if (isUser) Color.White else MaterialTheme.colorScheme.onSurface,
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.widthIn(max = 330.dp)
         ) {
-            Text(
-                text = text,
-                color = NexusText,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
-            )
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                Text(text)
+                if (!isUser) {
+                    TextButton(onClick = onSpeak, contentPadding = PaddingValues(top = 4.dp)) {
+                        Text("🔊 استمع")
+                    }
+                }
+            }
         }
     }
 }
