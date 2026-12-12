@@ -152,7 +152,7 @@ private fun NexusChatApp(database: NexusDatabase, host: MainActivity) {
     val provider = remember(context) { LlamaCppModelProvider(context.applicationContext) }
     var isModelReady by remember { mutableStateOf(false) }
     var loadedModelPath by remember { mutableStateOf<String?>(null) }
-    var modelStatus by remember { mutableStateOf("لم يتم تحميل نموذج بعد") }
+    var modelStatus by remember { mutableStateOf("تهيئة النموذج المدمج...") }
     var selectedConversationId by remember { mutableStateOf<String?>(null) }
     var draft by remember { mutableStateOf("") }
     var isBusy by remember { mutableStateOf(false) }
@@ -163,55 +163,6 @@ private fun NexusChatApp(database: NexusDatabase, host: MainActivity) {
     var voiceConversationActive by remember { mutableStateOf(false) }
     var isAssistantSpeaking by remember { mutableStateOf(false) }
 
-    val modelPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                isBusy = true
-                modelStatus = "جارٍ التحقق من ملف GGUF واستيراده..."
-                try {
-                    val modelPath = withContext(Dispatchers.IO) {
-                        val modelDir = File(context.filesDir, "models").apply { mkdirs() }
-                        val staged = File(modelDir, "import-${UUID.randomUUID()}.part")
-                        try {
-                            val copied = context.contentResolver.openInputStream(uri)?.use { input ->
-                                staged.outputStream().use { output -> input.copyTo(output, 1024 * 1024) }
-                            } ?: error("تعذر قراءة الملف المختار")
-                            if (copied < 1_000_000L || staged.length() != copied) {
-                                error("الملف ناقص أو حجمه غير صالح")
-                            }
-                            val validHeader = staged.inputStream().use { input ->
-                                val magic = ByteArray(4)
-                                input.read(magic) == 4 && String(magic, Charsets.US_ASCII) == "GGUF"
-                            }
-                            if (!validHeader) error("هذا ليس ملف GGUF صالحاً. اختر ملف النموذج نفسه وليس ZIP أو مجلد النموذج.")
-                            val finalFile = File(modelDir, "nexus-model-${System.currentTimeMillis()}.gguf")
-                            if (!staged.renameTo(finalFile)) error("تعذر تثبيت ملف النموذج في مساحة التطبيق")
-                            finalFile.absolutePath
-                        } catch (e: Exception) {
-                            staged.delete()
-                            throw e
-                        }
-                    }
-                    val previousModelPath = preferences.getString("model_path", null)
-                    provider.loadModel(modelPath)
-                    preferences.edit().putString("model_path", modelPath).apply()
-                    loadedModelPath = modelPath
-                    if (previousModelPath != null && previousModelPath != modelPath) {
-                        withContext(Dispatchers.IO) { File(previousModelPath).takeIf { it.parentFile == File(context.filesDir, "models") }?.delete() }
-                    }
-                    isModelReady = true
-                    modelStatus = "النموذج المحلي جاهز · ${File(modelPath).length() / (1024 * 1024)} MB"
-                } catch (e: Exception) {
-                    isModelReady = provider.isReady
-                    modelStatus = "فشل تحميل النموذج: ${e.message ?: e.javaClass.simpleName}"
-                } finally {
-                    isBusy = false
-                }
-            }
-        }
-    }
 
     fun beginVoiceConversation() {
         if (voiceConversationActive || !isModelReady || isRestoringContext) return
@@ -286,26 +237,52 @@ private fun NexusChatApp(database: NexusDatabase, host: MainActivity) {
             selectedConversationId = existing.first().id
         }
 
-        // Restore the exact last successfully imported model after app restart.
-        val savedPath = preferences.getString("model_path", null)
-        val legacyModel = File(context.filesDir, "models/nexus-model.gguf")
-        val savedModel = savedPath?.let(::File)?.takeIf { it.isFile && it.length() > 0L }
-            ?: legacyModel.takeIf { it.isFile && it.length() > 0L }
-        if (savedModel != null) {
-            isBusy = true
-            modelStatus = "جارٍ استعادة النموذج المحفوظ..."
-            try {
-                provider.loadModel(savedModel.absolutePath)
-                preferences.edit().putString("model_path", savedModel.absolutePath).apply()
-                loadedModelPath = savedModel.absolutePath
-                isModelReady = true
-                modelStatus = "النموذج المحلي جاهز"
-            } catch (e: Exception) {
-                isModelReady = false
-                modelStatus = "تعذرت استعادة النموذج: ${e.message ?: e.javaClass.simpleName}"
-            } finally {
-                isBusy = false
+        // Install the bundled GGUF from this APK on first launch. No picker,
+        // external download, or user-supplied model is involved.
+        isBusy = true
+        modelStatus = "يجري تجهيز نموذج NEXUS المدمج لأول تشغيل..."
+        try {
+            val bundledModel = withContext(Dispatchers.IO) {
+                val modelDir = File(context.filesDir, "models").apply { mkdirs() }
+                val target = File(modelDir, "qwen2.5-0.5b-instruct-q4_k_m.gguf")
+                fun isValid(file: File): Boolean {
+                    if (!file.isFile || file.length() < 100_000_000L) return false
+                    return runCatching {
+                        file.inputStream().use { input ->
+                            val magic = ByteArray(4)
+                            input.read(magic) == 4 && String(magic, Charsets.US_ASCII) == "GGUF"
+                        }
+                    }.getOrDefault(false)
+                }
+                if (!isValid(target)) {
+                    target.delete()
+                    val staging = File(modelDir, "qwen-model-${UUID.randomUUID()}.part")
+                    try {
+                        context.assets.open("models/qwen2.5-0.5b-instruct-q4_k_m.gguf").use { input ->
+                            staging.outputStream().buffered(1024 * 1024).use { output ->
+                                input.copyTo(output, 1024 * 1024)
+                            }
+                        }
+                        if (!isValid(staging)) error("ملف النموذج المدمج غير مكتمل أو تالف")
+                        if (!staging.renameTo(target)) error("تعذر تثبيت النموذج داخل مساحة التطبيق")
+                    } catch (error: Throwable) {
+                        staging.delete()
+                        throw error
+                    }
+                }
+                target
             }
+            modelStatus = "تم تجهيز النموذج · جارٍ تشغيل محرك الذكاء الاصطناعي..."
+            provider.loadModel(bundledModel.absolutePath)
+            preferences.edit().putString("model_path", bundledModel.absolutePath).apply()
+            loadedModelPath = bundledModel.absolutePath
+            isModelReady = true
+            modelStatus = "NEXUS جاهز للعمل دون إنترنت"
+        } catch (e: Exception) {
+            isModelReady = false
+            modelStatus = "تعذر تشغيل النموذج المدمج: ${e.message ?: e.javaClass.simpleName}"
+        } finally {
+            isBusy = false
         }
     }
 
@@ -503,12 +480,11 @@ private fun NexusChatApp(database: NexusDatabase, host: MainActivity) {
                                 style = MaterialTheme.typography.headlineSmall,
                                 fontWeight = FontWeight.Bold)
                             Spacer(Modifier.height(10.dp))
-                            Text("مساعد ذكاء اصطناعي محلي. استورد ملف GGUF لتبدأ المحادثة.",
-                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
-                            Spacer(Modifier.height(16.dp))
-                            Button(onClick = { modelPicker.launch(arrayOf("application/octet-stream", "application/x-gguf", "*/*")) }, enabled = !isBusy) {
-                                Text("اختيار ملف النموذج")
-                            }
+                            Text(
+                                if (isModelReady) "مساعد ذكاء اصطناعي يعمل محلياً دون اتصال بالإنترنت."
+                                else "يجري تجهيز النموذج المدمج تلقائياً. أبقِ التطبيق مفتوحاً حتى يكتمل التشغيل.",
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                            )
                         }
                     } else {
                         LazyColumn(
@@ -557,13 +533,17 @@ private fun NexusChatApp(database: NexusDatabase, host: MainActivity) {
                                     }
                                 )
                             }
-                            Text("الصوت محلي بالكامل: Moonshine v2 للتعرف على العربية وSupertonic 3 للنطق العربي. بعد تثبيت هذه النسخة لا يحتاج الصوت إلى حزم Android أو اتصال بالإنترنت.",
+                            Text(
+                                "النموذج مدمج داخل ملف التطبيق ولا يحتاج إلى تنزيل أو استيراد. يعمل الذكاء الاصطناعي والتعرف على الكلام والنطق العربي محلياً بعد التثبيت.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            HorizontalDivider()
+                            Text("حول التطبيق", style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold)
+                            Text("NEXUS AI · الإصدار 0.7.0")
+                            Text("صاحب الفكرة والمطور: bs7sm")
+                            Text("© 2026 NEXUS AI · جميع الحقوق محفوظة",
                                 style = MaterialTheme.typography.bodySmall)
-                            OutlinedButton(
-                                onClick = { modelPicker.launch(arrayOf("application/octet-stream", "application/x-gguf", "*/*")) },
-                                enabled = !isBusy,
-                                modifier = Modifier.fillMaxWidth()
-                            ) { Text("تغيير نموذج GGUF") }
                         }
                     },
                     confirmButton = {

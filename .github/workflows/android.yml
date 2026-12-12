@@ -1,4 +1,4 @@
-name: Build NEXUS AI Android with offline Arabic voice
+name: Build NEXUS AI 0.7.0 single-APK offline bundle
 
 on:
   workflow_dispatch:
@@ -37,6 +37,20 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Bundle Qwen2.5 0.5B GGUF model into APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/assets/models
+          MODEL="app/src/main/assets/models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+          curl --fail --location --retry 5 --retry-all-errors \
+            "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf" \
+            --output "$MODEL"
+          echo "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db  $MODEL" | sha256sum --check -
+          test "$(stat -c%s "$MODEL")" -eq 491400032
+          test "$(head -c 4 "$MODEL")" = "GGUF"
+          du -h "$MODEL"
+
       - name: Download bundled offline Arabic speech models
         shell: bash
         run: |
@@ -67,7 +81,7 @@ jobs:
           test -s "$TTS_DIR/voice.bin"
           du -sh app/src/main/assets/audio_models
 
-      - name: Verify NEXUS 0.6 contracts
+      - name: Verify NEXUS 0.7 embedded-model contracts
         run: python3 scripts/verify_nexus05.py
 
       - name: Run unit tests and build Debug APK
@@ -76,5 +90,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: nexus-ai-0.6-arabic-voice-debug
+          name: nexus-ai-0.7.0-single-apk-debug
           path: app/build/outputs/apk/debug/*.apk

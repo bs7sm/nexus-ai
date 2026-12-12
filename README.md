@@ -31,3 +31,12 @@ NEXUS AI now bundles an offline Arabic speech path in the APK build:
 - Hands-free listen → transcribe → local GGUF response → speak → listen loop.
 
 GitHub Actions downloads the model archives and packages their weights into the APK. No Android Arabic speech pack or runtime network connection is required for the voice feature after installation. The GGUF chat model is still imported separately. See `docs/ARABIC_VOICE_0.6.md` for model details and limitations.
+
+
+## NEXUS AI 0.7.0 — single-APK offline bundle
+
+- The Qwen2.5-0.5B-Instruct Q4_K_M GGUF model is downloaded and checksum-verified during CI, then packaged inside the APK under `assets/models/`.
+- On first launch, the app copies the bundled model into its private app storage and loads it automatically. No model picker, user import, or runtime model download is provided.
+- Arabic Moonshine ASR and Supertonic TTS assets continue to be bundled during CI.
+- About screen attribution: creator/developer `bs7sm`; copyright `© 2026 NEXUS AI`.
+- The APK is expected to be large (the GGUF alone is about 491 MB, in addition to audio models and native libraries). First launch needs sufficient free internal storage for the APK plus the private model copy.
